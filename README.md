@@ -1,6 +1,8 @@
 # screeny
 
-`screeny` is a graphical version of the Linux screen command based on the Borland C interface developed with the assistance of Google Antigravity written using Go via JetBrains GoLand tooling and Air AI assistant. 
+`screeny` is a cross-platform graphical version of the Linux terminal screen command based on the Borland C interface. This command was developed with the assistance of Google Antigravity, written using Go via JetBrains GoLand and the Air AI Agent. 
+
+This version of screen is for those that find remembering all the shortcut keys a hassle and prefer to more user-friendly interface that offers mouse support, menus, and easy to use windowing system.  
 
 ![img.png](img.png)
 
