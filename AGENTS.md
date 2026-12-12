@@ -53,6 +53,15 @@ GOOS=linux GOARCH=amd64 go vet ./src
 GOOS=darwin GOARCH=arm64 go vet ./src
 ```
 
+## GitHub Change Commits
+
+- When preparing a GitHub change and no commit description is provided, use `Update screeny (build <number>)` as the default commit subject, replacing `<number>` with the build number shown in About.
+- The About build number is source-controlled in `src/ui.go`, starts at `1000`, and increments by exactly `1` for each GitHub-bound change commit. Do not increment it for local builds, tests, or cross-compilation of the same source; all artifacts from a source revision share its build number.
+- Keep each new feature or change on a separate GitFlow-style branch. Use `<type>/YYYY-MM-DD/<description>` with the current local date (date only, no time), for example `feature/2026-12-12/add-session-search`; use the appropriate GitFlow type such as `feature`, `release`, or `hotfix`.
+- Before creating a branch for a new feature, ask the user for approval and wait for confirmation. Do not create a branch without authorization.
+- When asked to push changes and no PR details are supplied, use a concise PR title describing the change (for example, `Add session search`) and a description with a `Summary` of the user-visible changes plus a `Verification` section listing the checks actually run and their results. Explicitly note checks not run; never claim unverified results.
+- Do not commit or push unless explicitly requested.
+
 ## Architectural Conventions & Invariants
 
 1. **Zero Dependencies & Pure Go (`CGO_ENABLED=0`)**:

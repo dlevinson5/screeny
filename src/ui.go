@@ -10,7 +10,10 @@ import (
 	"time"
 )
 
-const ver = "1.0"
+const (
+	ver      = "1.0"
+	buildNum = 1000
+)
 
 var (
 	fa = [6]string{"╔", "═", "╗", "║", "╚", "╝"}
@@ -561,10 +564,8 @@ func draw() {
 		s := " " + nm + " "
 		if i == MO {
 			putText(0, MX[i], s, style("black on_green"))
-			putText(0, MX[i]+1, runeAt(nm, 0), style("red on_green"))
 		} else {
 			putText(0, MX[i], s, barSt)
-			putText(0, MX[i]+1, runeAt(nm, 0), style("red on_c7"))
 		}
 	}
 	tm := time.Now().Format("15:04")
@@ -675,14 +676,11 @@ func domenu(start int) string {
 				putText(2+i, mc+1, "├"+strings.Repeat("─", max(0, mw-4))+"┤", style("black on_c7"))
 			} else {
 				st := style("black on_c7")
-				hst := style("red on_c7")
 				if i == ii {
 					st = style("black on_green")
-					hst = style("red on_green")
 				}
 				lb := mlabel(it)
 				putText(2+i, mc+2, runePad(" "+lb, mw-4), st)
-				putText(2+i, mc+3, runeAt(lb, 0), hst)
 				if it.key != "" {
 					putText(2+i, mc+mw-runeLen(it.key)-3, it.key, st)
 				}
@@ -1526,6 +1524,7 @@ func act(a string) {
 	case "about":
 		note("About", []string{
 			fmt.Sprintf("  screeny %s, by David Levinson", ver),
+			fmt.Sprintf("  Build: %d", buildNum),
 			"  A screen(1) with windows, menus and a mouse.",
 			"",
 			"  Terminal emulation: built-in (xterm-256color).",

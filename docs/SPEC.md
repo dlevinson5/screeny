@@ -15,7 +15,7 @@ This document is the reverse-engineered baseline specification of `screeny` (`ve
    - **Prefix-free Function Keys** (`F1`–`F12`) for one-press access.
    - **Classic `Ctrl-A` prefix & `:` command line** for `screen(1)` muscle memory (with `Ctrl-A` + F-key passing the F-key through to the child application).
 3. **Inline discoverability**:
-   - Red mnemonic first-letter accelerators in the menu bar, dropdown items, and 3D dialog buttons.
+   - Highlighted mnemonic first-letter accelerators on 3D dialog buttons.
    - Pressing `Ctrl-A` replaces the bottom bar with a live green `Ctrl-A:` cheat sheet.
    - Entering Copy Mode (`F7` / `C-a [`) or Keyboard Move/Size (`C-a m`) displays inline keybinding prompts on row `rows-1`.
    - Menu items display their primary shortcut right-aligned inside the dropdown.
@@ -29,7 +29,7 @@ This document is the reverse-engineered baseline specification of `screeny` (`ve
 
 ## 2. Screen Layout & Visual Architecture
 
-The terminal enters alternate screen mode (`\x1b[?1049h`) with hidden hardware cursor by default (`\x1b[?25l`), SGR extended mouse reporting (`?1000h`, `?1006h`), and button-motion drag tracking (`?1002h`).
+The terminal enters alternate screen mode (`\x1b[?1049h`) with hidden hardware cursor by default (`\x1b[?25l`), SGR extended mouse reporting (`?1000h`, `?1006h`), button-motion drag tracking (`?1002h`), and Kitty keyboard reporting (`\x1b[>26u`: all keys, event types, and associated text). On exit, `\x1b[<u` restores the prior Kitty keyboard mode.
 
 Coordinates are 0-indexed `(row, col)` across `rows × cols` (default `24 × 80` until `TIOCGWINSZ` / `stty size` updates them).
 
@@ -54,7 +54,7 @@ Row rows-1   ├─────────────────────�
 
 | Region | Row(s) | Style & Contents |
 |---|---|---|
-| **Menu Bar** | `0` | Background `black on_c7`. Left-aligned menu titles (`MX`: cols `1, 10, 19, 26, 36`) with `" <Title> "` and red first-letter hotkey (`red on_c7`, or `black on_green` / `red on_green` when open). Right-aligned session name and 24-hour clock: `" <NM>  HH:MM "` (`time.Now().Format("15:04")`). |
+| **Menu Bar** | `0` | Background `black on_c7`. Left-aligned menu titles (`MX`: cols `1, 10, 19, 26, 36`) with `" <Title> "` (`black on_c7`, or `black on_green` when open). Right-aligned session name and 24-hour clock: `" <NM>  HH:MM "` (`time.Now().Format("15:04")`). |
 | **Desktop** | `1 .. rows-3` | Height `hh = rows - 3`. Filled with Unicode light-shade stipple `'░'` (`U+2591`) in `blue on_c7`. Hosts windows in back-to-front z-order (`W[0]` .. `W[len(W)-1]`). |
 | **Tab Strip** | `rows - 2` | Background `black on_cyan`. Lists windows sorted by window number `v.n` starting at col `1`, separated by 1 space. Format: `" <n><mark><title> "` (max `24` runes). Focused: `mark='*'`, `bold white on_blue`. Alerted background (`v.fl`): `mark='!'`, `bold yellow on_red`. Normal background: `mark=' '`, `black on_cyan`. Clickable spans stored in `TB`. |
 | **Status / Hint Bar** | `rows - 1` | Priority order:<br>1. **Active message** (`MSG != ""`): full-width `bold yellow on_red`, expires after `2500 ms` (`MT`).<br>2. **`Ctrl-A` prefix active** (`PFX == true`): full-width `black on_green` cheat sheet (`Ctrl-A:  c new   n next   p prev   0-9 window   d detach   k kill   [ copy   ] paste   ? help   Esc cancel`).<br>3. **Mode overrides**: Copy Mode or `kmove` prompt.<br>4. **Default F-key bar**: `black on_c7` with `red on_c7` key labels (`F1`–`F10`, `F12`) and clickable spans (`SB`). `F11` is intentionally omitted from the bar to fit 80 columns. Spacing adapts: `sp = 1` if `cols >= 90` (else `0`), `gap = 2` if `cols >= 100` (else `1`); items stop if `sx+tw > cols`. |
@@ -126,7 +126,7 @@ Row rows-1   ├─────────────────────�
 ### Dropdown Geometry & Behavior
 - **Position & size**: Row `1`, width `mw = max(runeLen(mlabel(it)) + runeLen(it.key)) + 8`, column `mc = max(0, min(MX[miIdx], cols - mw - 2))`, height `len(its) + 2`.
 - **Frame**: `shadow(1, mc, len(its)+2, mw, rows-1)` + `black on_c7` fill + inset single-line box `drawBox(1, mc+1, len(its)+2, mw-2, ...)`. Separators draw as `├───┤`.
-- **Items**: Highlighted row (`i == ii`) uses `black on_green` with first letter in `red on_green`. Unselected rows use `black on_c7` with `red on_c7` first letter. Shortcut key is right-aligned at `mc + mw - runeLen(it.key) - 3`.
+- **Items**: Highlighted row (`i == ii`) uses `black on_green`. Unselected rows use `black on_c7`. Mnemonic letters remain keyboard-selectable but are not visually highlighted. Shortcut key is right-aligned at `mc + mw - runeLen(it.key) - 3`.
 - **Keyboard controls**:
   - `Left` / `Right`: switch menu (`miIdx`), resetting item selection `ii = 0`.
   - `Up` / `Down`: move selection `ii` wrapping around and skipping separators.
@@ -159,6 +159,11 @@ All modal panels share `panel(r, c, h, w, ttl)` (`src/ui.go`):
 | `yn(q)` | Yes/No confirmation (`kill`, `[■]` close, `quit`). | Centered, `h=7`, `w = min(cols-4, max(38, runeLen(q)+6))`, title `"Confirm"`. Keys: `y`/`Y`/`Enter` → `true`; `n`/`N`/`Esc`/`eof` → `false`. Mouse: `[■]`, `Yes`, `No`, or click outside → `false`. |
 | `pick(ttl, items, sel)` | Scrollable item selector (`F5` / `list` window picker). | Centered, `vh = min(len(items), rows-8)`, `h = vh+2`. List rows in `black on_cyan`; selection in `bold white on_green`. Keys: `Up`/`Down`/`wheelup`/`wheeldown`, `PgUp`/`PgDn`, `Home`/`End`, `Enter` accept, `Esc` cancel, single-rune match jumps to first item starting with that rune. Mouse: click row selects immediately; `[■]` or click outside cancels. |
 | `note(ttl, lines)` | Scrollable read-only text viewer (`F1` Help, `About`, `Window info`). | Centered, `vh = min(len(lines), rows-7)`, `h = vh+3`. Footer `"Up/Down scroll, Esc or any key closes"` in `c8 on_c7`. Keys/Mouse: `Up`/`Down`/`wheelup`/`wheeldown`/`PgUp`/`PgDn` scroll; any other key or click closes. |
+
+### About Dialog
+
+- `Help` → `About` and `C-a v` display the application version and source-controlled build number on separate lines.
+- The build number starts at `1000` and increments by `1` for each GitHub-bound change commit. Builds and cross-compilation from the same source revision share the same number.
 
 ---
 
@@ -314,7 +319,7 @@ All modal panels share `panel(r, c, h, w, ttl)` (`src/ui.go`):
   - Linux: `TIOCGPTN` + `TIOCSPTLCK` → `/dev/pts/%d`.
   - macOS: `TIOCPTYGRANT` + `TIOCPTYUNLK` + `TIOCPTYGNAME`.
 - **Child Process**: spawns `$SHELL` (fallback `/bin/sh`) or `/bin/sh -c <cmd>` with `Setsid: true`, `Setctty: true`, stripping `SCREENY_DAEMON`, `TOK_DAEMON`, and `TERM`, setting `TERM=xterm-256color`.
-- **Key Input Pipeline**: `decode` parses raw ANSI/UTF-8 bytes into normalized key names (`ctrl-*`, `alt-*`, `shift-*`, `f1`–`f12`, `pgup`/`pgdn`, etc.) → `keyToBytes` encodes back to VT bytes respecting `appc`. Normal key writes in `sendkey` pause `4 ms` to coalesce immediate child echo before the next render.
+- **Key Input Pipeline**: `decode` parses raw ANSI/UTF-8 and Kitty CSI-u reports into normalized key names (`ctrl-*`, `alt-*`, `shift-*`, `f1`–`f12`, `pgup`/`pgdn`, etc.) → `keyToBytes` encodes back to VT bytes respecting `appc`. Normal key writes in `sendkey` pause `4 ms` to coalesce immediate child echo before the next render.
 - **Double-Buffered Flush (`term.go`)**: compares `back` vs `front` cell-by-cell (`cell{r rune, s uint32}`), emitting minimal `\x1b[r;cH` jumps and SGR style resets. Main loop renders at ~`50 Hz` (`20 ms` `inkey` poll) when active or on PTY/input activity, plus a `1000 ms` periodic redraw for the clock.
 
 ---
