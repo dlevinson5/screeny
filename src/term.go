@@ -722,6 +722,9 @@ func handleKey(k string) string {
 		back, front, curR = nil, nil, -1
 		updateSize()
 		return "resize"
+	case k == "quit":
+		eof.Store(true)
+		return "eof"
 	case strings.HasPrefix(k, "\x00"):
 		f := strings.Split(k[1:], ";")
 		mouseR, _ = strconv.Atoi(f[1])

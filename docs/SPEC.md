@@ -15,7 +15,7 @@ This document is the reverse-engineered baseline specification of `screeny` (`ve
    - **Prefix-free Function Keys** (`F1`–`F12`) for one-press access.
    - **Classic `Ctrl-A` prefix & `:` command line** for `screen(1)` muscle memory (with `Ctrl-A` + F-key passing the F-key through to the child application).
 3. **Inline discoverability**:
-   - Highlighted mnemonic first-letter accelerators on 3D dialog buttons.
+   - Default/selected 3D dialog buttons highlighted (`bold white on_green` vs `black on_green`).
    - Pressing `Ctrl-A` replaces the bottom bar with a live green `Ctrl-A:` cheat sheet.
    - Entering Copy Mode (`F7` / `C-a [`) or Keyboard Move/Size (`C-a m`) displays inline keybinding prompts on row `rows-1`.
    - Menu items display their primary shortcut right-aligned inside the dropdown.
@@ -104,6 +104,7 @@ Row rows-1   ├─────────────────────�
 | | | `Previous window` | `prev` | `F3` |
 | | | `Last used window` | `other` | `C-a C-a` |
 | | | `Select window...` | `list` | `F5` |
+| | | `Sessions...` | `sessions` | — |
 | | | *separator* (`-`) | — | — |
 | | | `Tile in a grid` | `tile` | `F9` |
 | | | `Tile stacked` | `tileh` | `C-a S` |
@@ -139,6 +140,7 @@ Row rows-1   ├─────────────────────�
   - Release over a valid item triggers `goRun`, enforces a minimum `90 ms` highlight dwell from `ct` so the selection flash is visible, then executes the action.
   - Click or release outside menu bar and dropdown closes the menu.
 - **Background pumping**: `domenu` calls `pumpall()` on every `100 ms` tick so background windows stay alive while a menu is open.
+- **Cursor suppression**: `drawwin` suppresses `setCurs` while `MO >= 0`, and `domenu` calls `hideCurs()` before `flush()` so the underlying window's cursor never shows through open menus.
 
 ---
 
@@ -149,20 +151,23 @@ All modal panels share `panel(r, c, h, w, ttl)` (`src/ui.go`):
 - Fill `black on_c7` with double-line border `╔═╗║╚╝` in `bold white on_c7`.
 - Close gadget `[■]` at `(r, c+2..c+4)` (`■` in `bold green on_c7`).
 - Centered title `ttl` truncated to `w-10` runes.
-- 3D shadow buttons (`drawbtn`): `"  <lbl>  "` on `on_green` (`bold white` for default button, `black` otherwise, first rune `bold yellow on_green`), with `▄` on right and `▀` along bottom+1 in `black on_c7`.
+- 3D shadow buttons (`drawbtn`): `"  <lbl>  "` on `on_green` (`bold white` when focused/selected, `black` otherwise, without single-character highlighting), with `▄` on right and `▀` along bottom+1 in `black on_c7`. While pressed (`btnPress`), the green button face shifts 1 column right over the `▄` shadow and clears the bottom `▀` shadow and left column to `black on_c7` spaces.
+- Button activation (mouse release over the armed button, or Enter/Space/hotkey) redraws the pressed look and holds it for `120 ms` before the dialog closes, so a fast mouse click still visibly shows the pressed state.
+- Non-text-input modal dialogs (`yn`, `pick`, `note`, `sessionsDialog`) call `hideCurs()` before `flush()` so the underlying window cursor never leaks through.
 
 ### Dialog Types
 
 | Function | Purpose | Layout & Controls |
 |---|---|---|
-| `ask(ttl, lbl, init)` | Single-line text prompt (`newcmd`, `rename`, `hardcopy`, `cmd`, copy-mode `/`). | Centered, `h=8`, `w = min(cols-4, max(44, runeLen(lbl)+6))`. Blue input field (`bold white on_blue`) with horizontal scroll indicators `◄`/`►` (`bold green on_blue`). Keys: `Enter` accept, `Esc` cancel, `BS`, `Del`, `Left`/`Right`, `Home`/`Ctrl-A`, `End`/`Ctrl-E`, `Ctrl-U` clear, printable runes. Mouse: `[■]`, `OK`, `Cancel`, or click outside cancels. |
-| `yn(q)` | Yes/No confirmation (`kill`, `[■]` close, `quit`). | Centered, `h=7`, `w = min(cols-4, max(38, runeLen(q)+6))`, title `"Confirm"`. Keys: `y`/`Y`/`Enter` → `true`; `n`/`N`/`Esc`/`eof` → `false`. Mouse: `[■]`, `Yes`, `No`, or click outside → `false`. |
+| `ask(ttl, lbl, init)` | Single-line text prompt (`newcmd`, `rename`, `hardcopy`, `cmd`, copy-mode `/`). | Centered, `h=8`, `w = min(cols-4, max(44, runeLen(lbl)+6))`. Blue input field (`bold white on_blue`) with horizontal scroll indicators `◄`/`►` (`bold green on_blue`). `Tab`/`Shift-Tab` cycles focus across input → `OK` → `Cancel` (`Left`/`Right` between buttons; `Space`/`Enter` activates focused button; cursor visible only when input is focused). Keys (when input focused): `Enter` accept, `Esc` cancel, `BS`, `Del`, `Left`/`Right`, `Home`/`Ctrl-A`, `End`/`Ctrl-E`, `Ctrl-U` clear, printable runes. Mouse: `[■]`, `OK`/`Cancel` press-and-release, input click refocuses input, or click outside cancels. |
+| `yn(q)` | Yes/No confirmation (`kill`, `[■]` close, `quit`). | Centered, `h=7`, `w = min(cols-4, max(38, runeLen(q)+6))`, title `"Confirm"`. `Tab`/`Shift-Tab`/`Left`/`Right` switches between `Yes` and `No`; `Space`/`Enter` activates focused button; `y`/`Y` → `true`; `n`/`N`/`Esc`/`eof` → `false`. Mouse: `[■]`, `Yes`/`No` press-and-release, or click outside → `false`. |
 | `pick(ttl, items, sel)` | Scrollable item selector (`F5` / `list` window picker). | Centered, `vh = min(len(items), rows-8)`, `h = vh+2`. List rows in `black on_cyan`; selection in `bold white on_green`. Keys: `Up`/`Down`/`wheelup`/`wheeldown`, `PgUp`/`PgDn`, `Home`/`End`, `Enter` accept, `Esc` cancel, single-rune match jumps to first item starting with that rune. Mouse: click row selects immediately; `[■]` or click outside cancels. |
-| `note(ttl, lines)` | Scrollable read-only text viewer (`F1` Help, `About`, `Window info`). | Centered, `vh = min(len(lines), rows-7)`, `h = vh+3`. Footer `"Up/Down scroll, Esc or any key closes"` in `c8 on_c7`. Keys/Mouse: `Up`/`Down`/`wheelup`/`wheeldown`/`PgUp`/`PgDn` scroll; any other key or click closes. |
+| `note(ttl, lines)` | Scrollable read-only text viewer (`F1` Help, `About`, `Window info`). | Centered, `vh = min(len(lines), rows-7)`, `h = vh+3`. The About dialog omits the close hint and its footer row (`h = vh+2`) unless it must scroll. Footer `"Up/Down scroll, Esc or any key closes"` when `len(lines) > vh`, or `"Esc or any key closes"` when everything fits, in `c8 on_c7`. Keys/Mouse: `Up`/`Down`/`wheelup`/`wheeldown`/`PgUp`/`PgDn` scroll; any other key or click closes. |
+| `sessionsDialog(items)` | Compact multi-select session closer (`Window` → `Sessions...`). | Centered, `vh = min(5, len(items), max(1, rows-10))`, `h = vh+5`, `w = max(29, min(cols-4, min(56, lw)))`, title `"Sessions"`. Rows show `[ ]` / `[x] <name> (Attached\|Detached)` with `▲`/`▼` scroll indicators when `len(items) > vh`. `Tab`/`Shift-Tab` cycles focus across list → `Close` → `Cancel` (`Left`/`Right` between buttons); buttons use standard 3-column face spacing (`2` blank cols after `▄`). Keys: `Up`/`Down`/`wheelup`/`wheeldown`, `PgUp`/`PgDn`, `Home`/`End`, `Space` toggle/activate, `Enter` confirm/activate, `Esc` cancel. Mouse: row click focuses list & toggles, `Close`/`Cancel`/`[■]`/outside click. Excludes current session when `ss != nil`. |
 
 ### About Dialog
 
-- `Help` → `About` and `C-a v` display the application version and source-controlled build number on separate lines.
+- `Help` → `About` and `C-a v` display the application version and source-controlled build number inline as `screeny <ver> (build <buildNum>)`.
 - The build number starts at `1000` and increments by `1` for each GitHub-bound change commit. Builds and cross-compilation from the same source revision share the same number.
 
 ---
@@ -344,6 +349,7 @@ All modal panels share `panel(r, c, h, w, ttl)` (`src/ui.go`):
 - **Daemon spawn**: re-execs `os.Executable()` with `SCREENY_DAEMON=<name>` and `Setsid: true`, polling `status` up to `5 s` (`100 × 50 ms`).
 - **Wire protocol**:
   - `status\n` → `<attached|detached> <pid>\n`
+  - `quit\n` → `ok\n` (pushes `"quit"` → `handleKey` sets `eof` so the daemon exits cleanly via `sessCleanup()` and `ptyReset()`).
   - `attach <rows> <cols>\n` → single-client takeover (drops prior client with `leaveSeq + "[detached: attached from another terminal]\r\n"`), pushes `"attach"` event to trigger full repaint.
   - Attached client → daemon framed packets (`[type:1B][len:2B BE][payload]`):
     - `'k'`: raw stdin bytes forwarded to `swapR`.

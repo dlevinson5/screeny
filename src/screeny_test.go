@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
 	"io"
@@ -8,8 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -691,24 +692,12 @@ func TestAboutIncludesVersionAndBuild(t *testing.T) {
 		screen.WriteByte('\n')
 	}
 	content := screen.String()
-	if !strings.Contains(content, fmt.Sprintf("screeny %s", ver)) {
-		t.Errorf("About is missing version %q:\n%s", ver, content)
+	want := fmt.Sprintf("screeny %s (build %d)", ver, buildNum)
+	if buildNum < 1000 || !strings.Contains(content, want) {
+		t.Errorf("About is missing %q (buildNum=%d):\n%s", want, buildNum, content)
 	}
-	var buildLine string
-	for _, line := range strings.Split(content, "\n") {
-		if i := strings.Index(line, "Build:"); i >= 0 {
-			buildLine = strings.TrimSpace(line[i:])
-			break
-		}
-	}
-	buildParts := strings.Fields(strings.TrimPrefix(buildLine, "Build:"))
-	buildText := ""
-	if len(buildParts) > 0 {
-		buildText = buildParts[0]
-	}
-	build, err := strconv.Atoi(buildText)
-	if buildLine == "" || err != nil || build != buildNum || buildNum < 1000 {
-		t.Errorf("About build number = %q, want %d (>= 1000)", buildLine, buildNum)
+	if strings.Contains(content, "Build:") {
+		t.Errorf("About should show build inline, not on a separate Build: line:\n%s", content)
 	}
 }
 
@@ -828,4 +817,639 @@ func TestMenuStyles(t *testing.T) {
 			t.Errorf("menu %q mnemonic %q returned %q, want %q", mn[check.menu], check.key, got, check.action)
 		}
 	}
+}
+
+func TestMenuAndDialogHideCursor(t *testing.T) {
+	setupFakeWin := func(input string) (*bytes.Buffer, func()) {
+		resetTerm()
+		resetUI()
+		var b bytes.Buffer
+		oi, oo := in, out
+		in, out = strings.NewReader(input), &b
+		v := newVT(19, 78, nil)
+		v.cy, v.cx = 1, 24
+		ptys[1] = &ptyS{v: v}
+		W = []*window{{id: 1, n: 0, r: 1, c: 0, h: 21, w: 80, nm: "sh", zm: true}}
+		return &b, func() {
+			afterFlush = nil
+			delete(ptys, 1)
+			in, out = oi, oo
+		}
+	}
+
+	assertHidden := func(name string, fn func()) {
+		t.Helper()
+		b, cleanup := setupFakeWin("")
+		defer cleanup()
+		flushes := 0
+		lastCurR := 999
+		afterFlush = func() {
+			flushes++
+			lastCurR = curR
+		}
+		fn()
+		if flushes == 0 {
+			t.Fatalf("%s: expected at least one flush", name)
+		}
+		if lastCurR != -1 {
+			t.Fatalf("%s: cursor leaked at curR=%d (want -1)", name, lastCurR)
+		}
+		if strings.Contains(b.String(), "\x1b[?25h") {
+			t.Fatalf("%s: emitted show-cursor sequence \\x1b[?25h: %q", name, b.String())
+		}
+	}
+
+	assertHidden("edit-menu", func() { domenu(2) })
+	assertHidden("yn", func() { yn("Close?") })
+	assertHidden("pick", func() { pick("Windows", []string{"0 sh"}, 0) })
+	assertHidden("note", func() { note("Help", []string{"line 1"}) })
+	assertHidden("sessions", func() { sessionsDialog([]sessEntry{{name: "s1"}}) })
+
+	// Verify draw() itself also suppresses setCurs while MO >= 0
+	_, cleanup := setupFakeWin("")
+	defer cleanup()
+	MO = 2
+	draw()
+	if curR != -1 {
+		t.Fatalf("draw() with MO=%d set curR=%d, want -1", MO, curR)
+	}
+}
+
+func TestSessionQuitIPC(t *testing.T) {
+	resetTerm()
+	resetUI()
+	dir, err := os.MkdirTemp("/tmp", "screeny-quit")
+	if err != nil {
+		t.Skip(err)
+	}
+	defer os.RemoveAll(dir)
+	t.Setenv("SCREENY_SESSION_DIR", dir)
+	t.Setenv("SCREENY_DAEMON", "q1")
+	oi, oo := in, out
+	r, err := sessNew("q1", false)
+	if err != nil || r != "daemon" {
+		t.Fatalf("sessNew %q %v", r, err)
+	}
+	defer func() {
+		sessCleanup()
+		in, out = oi, oo
+		resetTerm()
+		resetUI()
+	}()
+
+	if err := sessQuit("q1"); err != nil {
+		t.Fatalf("sessQuit(q1): %v", err)
+	}
+	if k := <-keys; k != "quit" {
+		t.Fatalf("expected quit key, got %q", k)
+	}
+	if got := handleKey("quit"); got != "eof" || !eof.Load() {
+		t.Fatalf("handleKey(quit) = %q, eof=%v; want eof, true", got, eof.Load())
+	}
+	if err := sessQuit("missing"); err == nil {
+		t.Fatalf("expected error quitting nonexistent session")
+	}
+
+	// Stale socket file with no listener (ECONNREFUSED)
+	staleLn, err := net.Listen("unix", sessPath("stale"))
+	if err != nil {
+		t.Fatalf("listen stale: %v", err)
+	}
+	staleLn.Close()
+	if err := sessQuit("stale"); err == nil {
+		t.Fatalf("expected error quitting stale socket")
+	}
+
+	// Server closing immediately without replying "ok\n"
+	badLn, err := net.Listen("unix", sessPath("bad"))
+	if err != nil {
+		t.Fatalf("listen bad: %v", err)
+	}
+	defer badLn.Close()
+	go func() {
+		if c, err := badLn.Accept(); err == nil {
+			c.Close()
+		}
+	}()
+	if err := sessQuit("bad"); err == nil {
+		t.Fatalf("expected error when server closes without ok")
+	}
+}
+
+func TestOtherSessionsAndDialog(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "screeny-dlg")
+	if err != nil {
+		t.Skip(err)
+	}
+	defer os.RemoveAll(dir)
+	t.Setenv("SCREENY_SESSION_DIR", dir)
+
+	startMockSess := func(name string, attached bool) (net.Listener, *atomic.Bool) {
+		ln, err := net.Listen("unix", sessPath(name))
+		if err != nil {
+			t.Fatalf("listen %s: %v", name, err)
+		}
+		var quit atomic.Bool
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				line, _ := bufio.NewReader(c).ReadString('\n')
+				switch strings.TrimSpace(line) {
+				case "status":
+					st := "detached"
+					if attached {
+						st = "attached"
+					}
+					fmt.Fprintf(c, "%s 99999\n", st)
+				case "quit":
+					quit.Store(true)
+					io.WriteString(c, "ok\n")
+					c.Close()
+					ln.Close()
+					os.Remove(sessPath(name))
+					return
+				}
+				c.Close()
+			}
+		}()
+		return ln, &quit
+	}
+
+	setupFakeUI := func(input io.Reader) func() {
+		resetTerm()
+		resetUI()
+		dragOn = true
+		var b bytes.Buffer
+		oi, oo := in, out
+		in, out = input, &b
+		v := newVT(19, 78, nil)
+		ptys[1] = &ptyS{v: v}
+		W = []*window{{id: 1, n: 0, r: 1, c: 0, h: 21, w: 80, nm: "sh", zm: true}}
+		return func() {
+			afterFlush = nil
+			delete(ptys, 1)
+			in, out = oi, oo
+		}
+	}
+
+	// 1. otherSessions filters current session when ss != nil, keeps "screeny" in -n mode (ss == nil)
+	lnA, _ := startMockSess("alpha", true)
+	defer lnA.Close()
+	lnS, _ := startMockSess("screeny", false)
+	defer lnS.Close()
+
+	ss = nil
+	gotAll := otherSessions()
+	if len(gotAll) != 2 || gotAll[0].name != "alpha" || gotAll[1].name != "screeny" {
+		t.Fatalf("-n mode otherSessions = %+v, want [alpha screeny]", gotAll)
+	}
+	ss = &sess{name: "alpha"}
+	gotOther := otherSessions()
+	if len(gotOther) != 1 || gotOther[0].name != "screeny" {
+		t.Fatalf("daemon otherSessions = %+v, want [screeny]", gotOther)
+	}
+	ss = nil
+
+	// 2. Scrollable dialog (> 5 items), [x] toggling, and Esc cancel
+	entries := []sessEntry{
+		{name: "s1"}, {name: "s2"}, {name: "s3"}, {name: "s4"},
+		{name: "s5"}, {name: "s6", attached: true}, {name: "s7"},
+	}
+	// Down x5 -> Space (check s6) -> Down -> Space (check s7) -> Enter
+	cleanup := setupFakeUI(strings.NewReader("\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B \x1b[B \r"))
+	var snapshots []string
+	afterFlush = func() {
+		var sb strings.Builder
+		for r := 0; r < rows; r++ {
+			sb.WriteString(scr(r))
+			sb.WriteByte('\n')
+		}
+		snapshots = append(snapshots, sb.String())
+	}
+	picked := sessionsDialog(entries)
+	cleanup()
+	if len(picked) != 2 || picked[0] != "s6" || picked[1] != "s7" {
+		t.Fatalf("sessionsDialog picked = %v, want [s6 s7]", picked)
+	}
+	if len(snapshots) < 8 {
+		t.Fatalf("expected >=8 snapshots, got %d", len(snapshots))
+	}
+	// Initial frame: compact (10 rows tall max, shows s1..s5, has ▼, no ▲, no hint text)
+	if !strings.Contains(snapshots[0], "[ ] s1") || !strings.Contains(snapshots[0], "[ ] s5") || strings.Contains(snapshots[0], "[ ] s6") {
+		t.Fatalf("initial dialog frame wrong:\n%s", snapshots[0])
+	}
+	if strings.Contains(snapshots[0], "Space toggle") || strings.Contains(snapshots[0], "Tab focus") {
+		t.Fatalf("sessions dialog should not display hint text:\n%s", snapshots[0])
+	}
+	if !strings.Contains(snapshots[0], "▼") || strings.Contains(snapshots[0], "▲") {
+		t.Fatalf("initial scroll indicators wrong:\n%s", snapshots[0])
+	}
+	// After 5 Downs + Space: scrolled to s2..s6, s6 checked, both ▲ and ▼ shown
+	mid := snapshots[6]
+	if !strings.Contains(mid, "[x] s6") || !strings.Contains(mid, "▲") || !strings.Contains(mid, "▼") {
+		t.Fatalf("scrolled mid frame wrong:\n%s", mid)
+	}
+
+	// PgDn, End, wheeldown, Up, PgUp, Home, wheelup navigation
+	// Start at 0 -> PgDn (5) -> Space (check s6) -> End (6) -> wheelup (5) -> Up (4) -> PgUp (0) -> wheeldown (1) -> Space (check s2) -> Home (0) -> Enter
+	navChunks := "\x1b[6~\x00 \x00\x1b[F\x00\x1b[<64;20;10M\x00\x1b[A\x00\x1b[5~\x00\x1b[<65;20;10M\x00 \x00\x1b[H\x00\r"
+	cleanup = setupFakeUI(&chunkReader{c: strings.Split(navChunks, "\x00")})
+	pickedNav := sessionsDialog(entries)
+	cleanup()
+	if len(pickedNav) != 2 || pickedNav[0] != "s2" || pickedNav[1] != "s6" {
+		t.Fatalf("scroll nav picked = %v, want [s2 s6]", pickedNav)
+	}
+
+	// Resize taller while scrolled to bottom must not panic (top + vh > n)
+	resizeChunks := "\x1b[F\x00\x1b[A\x00\r"
+	cleanup = setupFakeUI(&chunkReader{c: strings.Split(resizeChunks, "\x00")})
+	rows, cols = 12, 40
+	flushes := 0
+	afterFlush = func() {
+		flushes++
+		if flushes == 2 {
+			// After End scrolled to bottom (vh=2, sel=6, top=5), grow terminal to 24x80 (vh=5)
+			rows, cols = 24, 80
+		}
+	}
+	pickedResize := sessionsDialog(entries)
+	cleanup()
+	if pickedResize == nil {
+		t.Fatalf("resize while scrolled returned nil")
+	}
+
+	// Esc cancels and returns nil
+	cleanup = setupFakeUI(strings.NewReader(" \x1b"))
+	if got := sessionsDialog(entries); got != nil {
+		cleanup()
+		t.Fatalf("Esc returned %v, want nil", got)
+	}
+	cleanup()
+
+	// Mouse button & cancel hitboxes on 24x80 (vh=5, h=10, r=7, w=40, c=20, okc=35, cnc=47)
+	// 1) Toggle row 0 (r+1=8, c+2=22 -> 1-based 23;9) then press+release Close button (r+vh+2=14, okc+2=37 -> 38;15)
+	cleanup = setupFakeUI(&chunkReader{c: []string{"\x1b[<0;23;9M", "\x1b[<0;38;15M", "\x1b[<0;38;15m"}})
+	if got := sessionsDialog(entries); len(got) != 1 || got[0] != "s1" {
+		cleanup()
+		t.Fatalf("Close button click = %v, want [s1]", got)
+	}
+	cleanup()
+
+	// Tab / Shift-Tab navigation between list -> Close -> Cancel -> list
+	// Toggle s1 -> Tab (Close) -> Space/Enter wouldn't run Cancel; Tab (Cancel) -> Left (Close) -> Right (Cancel) -> Tab (list) -> Down (s2) -> Space (check s2) -> Tab (Close) -> Enter
+	tabChunks := "\x00 \x00\t\x00\t\x00\x1b[D\x00\x1b[C\x00\t\x00\x1b[B\x00 \x00\t\x00\r"
+	cleanup = setupFakeUI(&chunkReader{c: strings.Split(tabChunks, "\x00")})
+	if got := sessionsDialog(entries); len(got) != 2 || got[0] != "s1" || got[1] != "s2" {
+		cleanup()
+		t.Fatalf("Tab round-trip picked = %v, want [s1 s2]", got)
+	}
+	cleanup()
+
+	// Tab to Cancel then Enter (or Space) cancels and returns nil
+	cleanup = setupFakeUI(&chunkReader{c: []string{" ", "\t", "\t", "\r"}})
+	if got := sessionsDialog(entries); got != nil {
+		cleanup()
+		t.Fatalf("Tab to Cancel + Enter = %v, want nil", got)
+	}
+	cleanup()
+
+	// Shift-Tab from list wraps to Cancel, Space cancels
+	cleanup = setupFakeUI(&chunkReader{c: []string{" ", "\x1b[Z", " "}})
+	if got := sessionsDialog(entries); got != nil {
+		cleanup()
+		t.Fatalf("Shift-Tab to Cancel + Space = %v, want nil", got)
+	}
+	cleanup()
+
+	// 2) Cancel button (r+vh+2=14, cnc+2=49 -> 50;15) returns nil even after toggling
+	cleanup = setupFakeUI(&chunkReader{c: []string{" ", "\x1b[<0;50;15M", "\x1b[<0;50;15m"}})
+	if got := sessionsDialog(entries); got != nil {
+		cleanup()
+		t.Fatalf("Cancel button click = %v, want nil", got)
+	}
+	cleanup()
+
+	// 3) [■] close gadget (r=7, c+3=23 -> 24;8) returns nil
+	cleanup = setupFakeUI(&chunkReader{c: []string{" ", "\x1b[<0;24;8M"}})
+	if got := sessionsDialog(entries); got != nil {
+		cleanup()
+		t.Fatalf("[■] gadget click = %v, want nil", got)
+	}
+	cleanup()
+
+	// 4) Outside dialog click (0, 0 -> 1;1) returns nil
+	cleanup = setupFakeUI(&chunkReader{c: []string{" ", "\x1b[<0;1;1M"}})
+	if got := sessionsDialog(entries); got != nil {
+		cleanup()
+		t.Fatalf("outside click = %v, want nil", got)
+	}
+	cleanup()
+
+	// Mouse click toggles a row on small terminal (12x40) without panicking
+	cleanup = setupFakeUI(&chunkReader{c: []string{"\x1b[<0;20;4M", "\r"}})
+	rows, cols = 12, 40
+	pickedSmall := sessionsDialog(entries)
+	cleanup()
+	if len(pickedSmall) != 1 || pickedSmall[0] != "s1" {
+		t.Fatalf("small terminal click+enter = %v, want [s1]", pickedSmall)
+	}
+
+	// 3. act("sessions") integration with mock sockets (alpha, beta, screeny -> beta is index 1)
+	lnB, quitB := startMockSess("beta", false)
+	defer lnB.Close()
+	cleanup = setupFakeUI(&chunkReader{c: []string{"\x1b[B", " ", "\r"}})
+	act("sessions")
+	cleanup()
+	if !quitB.Load() || MSG != "Closed 1 session" {
+		t.Fatalf("expected beta to be quit; quitB=%v MSG=%q", quitB.Load(), MSG)
+	}
+
+	// Zero checked items via Close button press+release (2 items -> vh=2, h=7, r=8, w=40, c=20, okc=35, btn row r+vh+2=12 -> 1-based 38;13)
+	cleanup = setupFakeUI(&chunkReader{c: []string{"\x1b[<0;38;13M", "\x1b[<0;38;13m"}})
+	act("sessions")
+	cleanup()
+	if MSG != "No sessions selected" {
+		t.Fatalf("0-selected MSG = %q, want %q", MSG, "No sessions selected")
+	}
+
+	// Zero other sessions -> "No other sessions"
+	lnA.Close()
+	os.Remove(sessPath("alpha"))
+	lnS.Close()
+	os.Remove(sessPath("screeny"))
+	cleanup = setupFakeUI(strings.NewReader(""))
+	act("sessions")
+	cleanup()
+	if MSG != "No other sessions" {
+		t.Fatalf("empty MSG = %q, want %q", MSG, "No other sessions")
+	}
+}
+
+func TestNoteScrollHint(t *testing.T) {
+	runNote := func(action string) string {
+		resetTerm()
+		resetUI()
+		var b bytes.Buffer
+		oi, oo := in, out
+		in, out = strings.NewReader("x"), &b
+		ptys[1] = &ptyS{v: newVT(19, 78, nil)}
+		W = []*window{{id: 1, n: 0, r: 1, c: 0, h: 21, w: 80, nm: "sh", zm: true}}
+		defer func() {
+			delete(ptys, 1)
+			in, out = oi, oo
+		}()
+		act(action)
+		var sb strings.Builder
+		for r := 0; r < rows; r++ {
+			sb.WriteString(scr(r))
+			sb.WriteByte('\n')
+		}
+		return sb.String()
+	}
+
+	about := runNote("about")
+	if strings.Contains(about, "Up/Down scroll") {
+		t.Fatalf("About dialog should not mention scrolling when there is nothing to scroll:\n%s", about)
+	}
+	if strings.Contains(about, "Esc or any key closes") {
+		t.Fatalf("About dialog should not show the close hint:\n%s", about)
+	}
+
+	help := runNote("help")
+	if !strings.Contains(help, "Up/Down scroll, Esc or any key closes") {
+		t.Fatalf("Help dialog should show scroll hint when scrollable:\n%s", help)
+	}
+}
+
+func TestDialogButtonStyles(t *testing.T) {
+	defSt := style("bold white on_green")
+	unselectedSt := style("black on_green")
+
+	checkUniform := func(name string, row, col int, lbl string, want uint32) {
+		t.Helper()
+		txt := "  " + lbl + "  "
+		for off, r := range []rune(txt) {
+			c := back[row*cols+col+off]
+			if c.r != r || c.s != want {
+				t.Errorf("%s button %q col %d = (%q, style=%d), want (%q, style=%d)", name, lbl, off, c.r, c.s, r, want)
+			}
+		}
+	}
+
+	checkPressed := func(name string, row, col int, lbl string, want uint32) {
+		t.Helper()
+		bgSt := style("black on_c7")
+		if c := back[row*cols+col]; c.r != ' ' || c.s != bgSt {
+			t.Errorf("%s pressed %q left col = (%q, style=%d), want (' ', style=%d)", name, lbl, c.r, c.s, bgSt)
+		}
+		checkUniform(name+"-pressed", row, col+1, lbl, want)
+		bw := runeLen("  " + lbl + "  ")
+		for off := 1; off <= bw; off++ {
+			if c := back[(row+1)*cols+col+off]; c.r != ' ' || c.s != bgSt {
+				t.Errorf("%s pressed %q bottom shadow +%d = (%q, style=%d), want (' ', style=%d)", name, lbl, off, c.r, c.s, bgSt)
+			}
+		}
+	}
+
+	runDlg := func(input io.Reader, fn func()) {
+		resetTerm()
+		resetUI()
+		dragOn = true
+		var b bytes.Buffer
+		oi, oo := in, out
+		in, out = input, &b
+		ptys[1] = &ptyS{v: newVT(19, 78, nil)}
+		W = []*window{{id: 1, n: 0, r: 1, c: 0, h: 21, w: 80, nm: "sh", zm: true}}
+		defer func() {
+			afterFlush = nil
+			delete(ptys, 1)
+			in, out = oi, oo
+		}()
+		fn()
+	}
+
+	// ask: initial focus on input box -> both buttons unselected; Tab -> OK; Tab -> Cancel; Shift-Tab -> OK; Tab+Tab -> input
+	runDlg(strings.NewReader(""), func() {
+		ask("Rename", "Title:", "x")
+		w := min(cols-4, max(44, runeLen("Title:")+6))
+		r := rows/2 - 4
+		c := (cols - w) / 2
+		checkUniform("ask", r+5, c+w-22, "OK", unselectedSt)
+		checkUniform("ask", r+5, c+w-13, "Cancel", unselectedSt)
+		if curR != r+3 {
+			t.Errorf("ask input focus curR=%d, want %d", curR, r+3)
+		}
+	})
+
+	for _, tc := range []struct {
+		name               string
+		input              string
+		wantOK, wantCancel uint32
+		wantCurs           int
+	}{
+		{"ask-tab-ok", "\t", defSt, unselectedSt, -1},
+		{"ask-tab-cancel", "\t\t", unselectedSt, defSt, -1},
+		{"ask-shifttab-ok", "\t\x00\t\x00\x1b[Z", defSt, unselectedSt, -1},
+		{"ask-tab-wrap-input", "\t\x00\t\x00\t", unselectedSt, unselectedSt, 8 + 3},
+	} {
+		runDlg(&chunkReader{c: strings.Split(tc.input, "\x00")}, func() {
+			ask("Rename", "Title:", "x")
+			w := min(cols-4, max(44, runeLen("Title:")+6))
+			r := rows/2 - 4
+			c := (cols - w) / 2
+			checkUniform(tc.name, r+5, c+w-22, "OK", tc.wantOK)
+			checkUniform(tc.name, r+5, c+w-13, "Cancel", tc.wantCancel)
+			if tc.wantCurs == -1 && curR != -1 {
+				t.Errorf("%s curR=%d, want -1", tc.name, curR)
+			} else if tc.wantCurs != -1 && curR != r+3 {
+				t.Errorf("%s curR=%d, want %d", tc.name, curR, r+3)
+			}
+		})
+	}
+
+	// ask: Tab to Cancel + Enter cancels; Tab to OK + Space accepts
+	runDlg(&chunkReader{c: []string{"\t", "\t", "\r"}}, func() {
+		if s, ok := ask("Command", "Prompt:", "abc"); ok || s != "" {
+			t.Errorf("ask Tab->Cancel+Enter = (%q, %v), want (\"\", false)", s, ok)
+		}
+	})
+	runDlg(&chunkReader{c: []string{"\t", " "}}, func() {
+		if s, ok := ask("Command", "Prompt:", "abc"); !ok || s != "abc" {
+			t.Errorf("ask Tab->OK+Space = (%q, %v), want (\"abc\", true)", s, ok)
+		}
+	})
+
+	// ask: mouse press shifts green OK button over shadow before release accepts
+	wAsk := min(cols-4, max(44, runeLen("Prompt:")+6))
+	rAsk := rows/2 - 4
+	cAsk := (cols - wAsk) / 2
+	okcAsk := cAsk + wAsk - 22
+	askPress := fmt.Sprintf("\x1b[<0;%d;%dM", okcAsk+2, rAsk+6)
+	askRel := fmt.Sprintf("\x1b[<0;%d;%dm", okcAsk+2, rAsk+6)
+	runDlg(&chunkReader{c: []string{askPress, askRel}}, func() {
+		flushes := 0
+		checked := 0
+		afterFlush = func() {
+			flushes++
+			if flushes == 2 || flushes == 3 {
+				checkPressed("ask", rAsk+5, okcAsk, "OK", defSt)
+				checked++
+			}
+		}
+		if s, ok := ask("Command", "Prompt:", "hi"); !ok || s != "hi" {
+			t.Errorf("ask mouse press+release = (%q, %v), want (\"hi\", true)", s, ok)
+		}
+		if checked != 2 {
+			t.Errorf("ask pressed frames observed = %d, want 2 (press and held after release)", checked)
+		}
+	})
+
+	// yn: Yes selected initially, Tab moves to No, mouse press shifts Yes over shadow before release
+	runDlg(strings.NewReader(""), func() {
+		yn("Close?")
+		w := min(cols-4, max(38, runeLen("Close?")+6))
+		r := rows/2 - 3
+		c := (cols - w) / 2
+		bx := c + w/2 - 9
+		checkUniform("yn", r+4, bx, "Yes", defSt)
+		checkUniform("yn", r+4, bx+10, "No", unselectedSt)
+	})
+	runDlg(&chunkReader{c: []string{"\t", "\r"}}, func() {
+		if yn("Close?") {
+			t.Errorf("yn Tab->No+Enter returned true, want false")
+		}
+	})
+	wYn := min(cols-4, max(38, runeLen("Close?")+6))
+	rYn := rows/2 - 3
+	cYn := (cols - wYn) / 2
+	bxYn := cYn + wYn/2 - 9
+	ynPress := fmt.Sprintf("\x1b[<0;%d;%dM", bxYn+2, rYn+5)
+	ynRel := fmt.Sprintf("\x1b[<0;%d;%dm", bxYn+2, rYn+5)
+	runDlg(&chunkReader{c: []string{ynPress, ynRel}}, func() {
+		flushes := 0
+		checked := 0
+		afterFlush = func() {
+			flushes++
+			if flushes == 2 || flushes == 3 {
+				checkPressed("yn", rYn+4, bxYn, "Yes", defSt)
+				checked++
+			}
+		}
+		if !yn("Close?") {
+			t.Errorf("yn mouse press+release returned false, want true")
+		}
+		if checked != 2 {
+			t.Errorf("yn pressed frames observed = %d, want 2 (press and held after release)", checked)
+		}
+	})
+
+	// sessionsDialog: initial unselected, button spacing, Tab cycling, and mouse press over shadow
+	runDlg(strings.NewReader(""), func() {
+		sessionsDialog([]sessEntry{{name: "s1"}})
+		vh := 1
+		h := vh + 5
+		w := 40
+		r := (rows - h) / 2
+		c := (cols - w) / 2
+		okc := c + w - 25
+		cnc := c + w - 13
+		btnRow := r + vh + 2
+		checkUniform("sessions", btnRow, okc, "Close", unselectedSt)
+		checkUniform("sessions", btnRow, cnc, "Cancel", unselectedSt)
+
+		// Standard button spacing: '▄' shadow immediately after Close, then 2 blank spaces before Cancel
+		bgSt := style("black on_c7")
+		if got := back[btnRow*cols+okc+9]; got.r != '▄' || got.s != bgSt {
+			t.Errorf("Close right shadow = (%q, style=%d), want ('▄', style=%d)", got.r, got.s, bgSt)
+		}
+		for gap := 1; gap <= 2; gap++ {
+			if got := back[btnRow*cols+okc+9+gap]; got.r != ' ' || got.s != bgSt {
+				t.Errorf("button gap col +%d = (%q, style=%d), want (' ', style=%d)", gap, got.r, got.s, bgSt)
+			}
+		}
+	})
+
+	// Tab highlights Close, second Tab highlights Cancel
+	for _, tc := range []struct {
+		name               string
+		input              string
+		wantClose, wantCan uint32
+	}{
+		{"tab-close", "\t", defSt, unselectedSt},
+		{"tab-cancel", "\t\t", unselectedSt, defSt},
+	} {
+		runDlg(&chunkReader{c: strings.Split(tc.input, "")}, func() {
+			sessionsDialog([]sessEntry{{name: "s1"}})
+			vh := 1
+			h := vh + 5
+			w := 40
+			r := (rows - h) / 2
+			c := (cols - w) / 2
+			checkUniform(tc.name, r+vh+2, c+w-25, "Close", tc.wantClose)
+			checkUniform(tc.name, r+vh+2, c+w-13, "Cancel", tc.wantCan)
+		})
+	}
+
+	// sessionsDialog mouse press shifts Close button over its shadow before release (vh=1, h=6, r=9, btnRow=12 -> 1-based 38;13)
+	runDlg(&chunkReader{c: []string{"\x1b[<0;38;13M", "\x1b[<0;38;13m"}}, func() {
+		flushes := 0
+		checked := false
+		afterFlush = func() {
+			flushes++
+			if flushes == 2 {
+				checkPressed("sessions", 12, 35, "Close", defSt)
+				checked = true
+			}
+		}
+		res := sessionsDialog([]sessEntry{{name: "s1"}})
+		if res == nil || len(res) != 0 {
+			t.Errorf("sessions mouse press+release = %v, want []", res)
+		}
+		if !checked {
+			t.Errorf("sessions pressed frame was not observed")
+		}
+	})
 }

@@ -12,7 +12,7 @@ import (
 
 const (
 	ver      = "1.0"
-	buildNum = 1000
+	buildNum = 1001
 )
 
 var (
@@ -42,6 +42,7 @@ var mi = [][]menuItem{
 		{"Previous window", "prev", "F3"},
 		{"Last used window", "other", "C-a C-a"},
 		{"Select window...", "list", "F5"},
+		{"Sessions...", "sessions", ""},
 		{"-", "", ""},
 		{"Tile in a grid", "tile", "F9"},
 		{"Tile stacked", "tileh", "C-a S"},
@@ -542,7 +543,7 @@ func drawwin(v *window, hot bool) {
 		putText(v.r+h-1, v.c, "└─", ist)
 		putText(v.r+h-1, v.c+w-2, "─┘", ist)
 	}
-	if hot {
+	if hot && MO < 0 {
 		i := ptyGetInfo(v.id)
 		if i.curs && v.off == 0 {
 			setCurs(v.r+1+min(i.cy, h-3), v.c+1+min(i.cx, w-3))
@@ -686,6 +687,7 @@ func domenu(start int) string {
 				}
 			}
 		}
+		hideCurs()
 		flush()
 		if goRun {
 			if dt := nowMS() - ct; dt < 90 {
@@ -800,33 +802,91 @@ func panel(r, c, h, w int, ttl string) {
 	putText(r, c+(w-runeLen(mt))/2, mt, pst)
 }
 
-func drawbtn(r, c int, lbl string, def bool) int {
+type dlgBtn struct {
+	r, c, w int
+	lbl     string
+}
+
+func (b dlgBtn) hit(mr, mc int) bool {
+	return mr == b.r && mc >= b.c && mc < b.c+b.w
+}
+
+type btnPress struct {
+	armed int
+	down  bool
+}
+
+func (bp *btnPress) draw(btns []dlgBtn, selIdx int) {
+	for i := range btns {
+		pressed := bp.down && bp.armed == i
+		btns[i].w = drawbtn(btns[i].r, btns[i].c, btns[i].lbl, selIdx == i, pressed)
+	}
+}
+
+func (bp *btnPress) handleMouse(k string, btns []dlgBtn) (fired int, consumed bool) {
+	switch k {
+	case "click":
+		for i, b := range btns {
+			if b.hit(mouseR, mouseC) {
+				bp.armed = i
+				bp.down = true
+				return -1, true
+			}
+		}
+	case "drag":
+		if bp.armed >= 0 {
+			bp.down = btns[bp.armed].hit(mouseR, mouseC)
+			return -1, true
+		}
+	case "release":
+		if bp.armed >= 0 {
+			idx := bp.armed
+			over := btns[idx].hit(mouseR, mouseC)
+			bp.armed = -1
+			bp.down = false
+			if over {
+				return idx, true
+			}
+			return -1, true
+		}
+	}
+	return -1, false
+}
+
+func drawbtn(r, c int, lbl string, def, pressed bool) int {
 	s := "  " + lbl + "  "
 	bw := runeLen(s)
 	st := style("black on_green")
 	if def {
 		st = style("bold white on_green")
 	}
-	putText(r, c, s, st)
-	putText(r, c+2, runeAt(lbl, 0), style("bold yellow on_green"))
-	putText(r, c+bw, "▄", style("black on_c7"))
-	putText(r+1, c+1, strings.Repeat("▀", bw), style("black on_c7"))
+	if pressed {
+		putText(r, c, " ", style("black on_c7"))
+		putText(r, c+1, s, st)
+		putText(r+1, c+1, strings.Repeat(" ", bw), style("black on_c7"))
+	} else {
+		putText(r, c, s, st)
+		putText(r, c+bw, "▄", style("black on_c7"))
+		putText(r+1, c+1, strings.Repeat("▀", bw), style("black on_c7"))
+	}
 	return bw
 }
 
 func ask(ttl, lbl, init string) (string, bool) {
 	s := init
 	p := runeLen(s)
-	for {
-		pumpall()
-		draw()
-		w := min(cols-4, max(44, runeLen(lbl)+6))
-		r := rows/2 - 4
-		c := (cols - w) / 2
+	focus := 0
+	bp := btnPress{armed: -1}
+	var r, c, w, iw, vo int
+	var btns []dlgBtn
+	render := func() {
+		w = min(cols-4, max(44, runeLen(lbl)+6))
+		r = rows/2 - 4
+		c = (cols - w) / 2
 		panel(r, c, 8, w, ttl)
 		putText(r+2, c+2, runeSlice(lbl, 0, w-4), style("black on_c7"))
-		iw := w - 4
-		vo := max(0, p-(iw-2))
+		iw = w - 4
+		vo = max(0, p-(iw-2))
 		putText(r+3, c+2, runePad(runeSlice(s, vo), iw), style("bold white on_blue"))
 		if vo > 0 {
 			putText(r+3, c+2, "◄", style("bold green on_blue"))
@@ -834,50 +894,104 @@ func ask(ttl, lbl, init string) (string, bool) {
 		if runeLen(s)-vo > iw {
 			putText(r+3, c+2+iw-1, "►", style("bold green on_blue"))
 		}
-		okc := c + w - 22
-		cnc := c + w - 13
-		okw := drawbtn(r+5, okc, "OK", true)
-		cnw := drawbtn(r+5, cnc, "Cancel", false)
-		setCurs(r+3, c+2+p-vo)
+		btns = []dlgBtn{
+			{r: r + 5, c: c + w - 22, lbl: "OK"},
+			{r: r + 5, c: c + w - 13, lbl: "Cancel"},
+		}
+		bp.draw(btns, focus-1)
+		if focus == 0 {
+			setCurs(r+3, c+2+p-vo)
+		} else {
+			hideCurs()
+		}
 		flush()
+	}
+	flash := func(idx int) {
+		bp.armed = idx
+		bp.down = true
+		render()
+		time.Sleep(120 * time.Millisecond)
+	}
+	for {
+		pumpall()
+		draw()
+		render()
 		k, ok := inkey(100)
-		if !ok || k == "release" || k == "drag" {
+		if !ok {
+			continue
+		}
+		if fired, used := bp.handleMouse(k, btns); used {
+			if bp.armed >= 0 {
+				focus = bp.armed + 1
+			}
+			if fired == 0 {
+				flash(0)
+				return s, true
+			}
+			if fired == 1 {
+				flash(1)
+				return "", false
+			}
+			continue
+		}
+		if k == "release" || k == "drag" {
 			continue
 		}
 		switch {
-		case k == "eof":
+		case k == "eof" || k == "esc":
 			return "", false
+		case k == "tab":
+			focus = (focus + 1) % 3
+		case k == "shift-tab":
+			focus = (focus + 2) % 3
 		case k == "enter":
+			if focus == 2 {
+				flash(1)
+				return "", false
+			}
+			flash(0)
 			return s, true
-		case k == "esc":
-			return "", false
+		case k == " " && focus != 0:
+			if focus == 2 {
+				flash(1)
+				return "", false
+			}
+			flash(0)
+			return s, true
 		case k == "click":
 			if mouseR == r && mouseC >= c+2 && mouseC <= c+4 {
 				return "", false
-			} else if mouseR == r+5 && mouseC >= okc && mouseC < okc+okw {
-				return s, true
-			} else if mouseR == r+5 && mouseC >= cnc && mouseC < cnc+cnw {
-				return "", false
+			} else if mouseR == r+3 && mouseC >= c+2 && mouseC < c+2+iw {
+				focus = 0
+				p = min(runeLen(s), vo+mouseC-(c+2))
 			} else if mouseR < r || mouseR >= r+8 || mouseC < c || mouseC >= c+w {
 				return "", false
 			}
-		case k == "bs" && p > 0:
+		case focus == 0 && k == "bs" && p > 0:
 			s = runeSlice(s, 0, p-1) + runeSlice(s, p)
 			p--
-		case k == "del":
+		case focus == 0 && k == "del":
 			s = runeSlice(s, 0, p) + runeSlice(s, p+1)
 		case k == "left":
-			p = max(0, p-1)
+			if focus == 0 {
+				p = max(0, p-1)
+			} else if focus == 2 {
+				focus = 1
+			}
 		case k == "right":
-			p = min(runeLen(s), p+1)
-		case k == "home" || k == "ctrl-a":
+			if focus == 0 {
+				p = min(runeLen(s), p+1)
+			} else if focus == 1 {
+				focus = 2
+			}
+		case focus == 0 && (k == "home" || k == "ctrl-a"):
 			p = 0
-		case k == "end" || k == "ctrl-e":
+		case focus == 0 && (k == "end" || k == "ctrl-e"):
 			p = runeLen(s)
-		case k == "ctrl-u":
+		case focus == 0 && k == "ctrl-u":
 			s = ""
 			p = 0
-		case runeLen(k) == 1:
+		case focus == 0 && runeLen(k) == 1:
 			s = runeSlice(s, 0, p) + k + runeSlice(s, p)
 			p++
 		}
@@ -885,33 +999,73 @@ func ask(ttl, lbl, init string) (string, bool) {
 }
 
 func yn(q string) bool {
-	for {
-		pumpall()
-		draw()
-		w := min(cols-4, max(38, runeLen(q)+6))
-		r := rows/2 - 3
-		c := (cols - w) / 2
+	focus := 0
+	bp := btnPress{armed: -1}
+	var r, c, w int
+	var btns []dlgBtn
+	render := func() {
+		w = min(cols-4, max(38, runeLen(q)+6))
+		r = rows/2 - 3
+		c = (cols - w) / 2
 		panel(r, c, 7, w, "Confirm")
 		putText(r+2, c+2, runeSlice(q, 0, w-4), style("black on_c7"))
 		bx := c + w/2 - 9
-		yw := drawbtn(r+4, bx, "Yes", true)
-		nw := drawbtn(r+4, bx+10, "No", false)
+		btns = []dlgBtn{
+			{r: r + 4, c: bx, lbl: "Yes"},
+			{r: r + 4, c: bx + 10, lbl: "No"},
+		}
+		bp.draw(btns, focus)
+		hideCurs()
 		flush()
+	}
+	flash := func(idx int) {
+		bp.armed = idx
+		bp.down = true
+		render()
+		time.Sleep(120 * time.Millisecond)
+	}
+	for {
+		pumpall()
+		draw()
+		render()
 		k, ok := inkey(100)
 		if !ok {
 			continue
 		}
+		if fired, used := bp.handleMouse(k, btns); used {
+			if bp.armed >= 0 {
+				focus = bp.armed
+			}
+			if fired == 0 {
+				flash(0)
+				return true
+			}
+			if fired == 1 {
+				flash(1)
+				return false
+			}
+			continue
+		}
 		switch k {
-		case "y", "Y", "enter":
+		case "tab", "shift-tab":
+			focus = 1 - focus
+		case "left":
+			focus = 0
+		case "right":
+			focus = 1
+		case "y", "Y":
+			flash(0)
 			return true
-		case "n", "N", "esc", "eof":
+		case "n", "N":
+			flash(1)
+			return false
+		case "enter", " ":
+			flash(focus)
+			return focus == 0
+		case "esc", "eof":
 			return false
 		case "click":
 			if mouseR == r && mouseC >= c+2 && mouseC <= c+4 {
-				return false
-			} else if mouseR == r+4 && mouseC >= bx && mouseC < bx+yw {
-				return true
-			} else if mouseR == r+4 && mouseC >= bx+10 && mouseC < bx+10+nw {
 				return false
 			} else if mouseR < r || mouseR >= r+7 || mouseC < c || mouseC >= c+w {
 				return false
@@ -943,6 +1097,9 @@ func pick(ttl string, items []string, sel int) int {
 		if sel >= top+vh {
 			top = sel - vh + 1
 		}
+		if top+vh > n {
+			top = max(0, n-vh)
+		}
 		panel(r, c, vh+2, w, ttl)
 		for i := 0; i < vh; i++ {
 			st := style("black on_cyan")
@@ -951,6 +1108,7 @@ func pick(ttl string, items []string, sel int) int {
 			}
 			putText(r+1+i, c+1, runePad(" "+items[top+i], w-2), st)
 		}
+		hideCurs()
 		flush()
 		k, ok := inkey(100)
 		if !ok || k == "release" || k == "drag" {
@@ -994,7 +1152,204 @@ func pick(ttl string, items []string, sel int) int {
 	}
 }
 
+func otherSessions() []sessEntry {
+	var out []sessEntry
+	for _, s := range sessList() {
+		if ss != nil && s.name == ss.name {
+			continue
+		}
+		out = append(out, s)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
+	return out
+}
+
+func formatSessionRow(e sessEntry, checked bool) string {
+	mk := "[ ]"
+	if checked {
+		mk = "[x]"
+	}
+	st := "Detached"
+	if e.attached {
+		st = "Attached"
+	}
+	return fmt.Sprintf("%s %s (%s)", mk, e.name, st)
+}
+
+func sessionsDialog(items []sessEntry) []string {
+	n := len(items)
+	if n == 0 {
+		return nil
+	}
+	checked := make([]bool, n)
+	sel, top, focus := 0, 0, 0
+	bp := btnPress{armed: -1}
+	var r, c, h, w, vh int
+	var btns []dlgBtn
+	collect := func() []string {
+		res := []string{}
+		for i, e := range items {
+			if checked[i] {
+				res = append(res, e.name)
+			}
+		}
+		return res
+	}
+	render := func() {
+		vh = min(5, min(n, max(1, rows-10)))
+		h = vh + 5
+		lw := 40
+		for _, e := range items {
+			lw = max(lw, runeLen(formatSessionRow(e, false))+6)
+		}
+		w = max(29, min(cols-4, min(56, lw)))
+		r = max(1, (rows-h)/2)
+		c = max(0, (cols-w)/2)
+		if sel < top {
+			top = sel
+		}
+		if sel >= top+vh {
+			top = sel - vh + 1
+		}
+		if top+vh > n {
+			top = max(0, n-vh)
+		}
+		panel(r, c, h, w, "Sessions")
+		for i := 0; i < vh; i++ {
+			idx := top + i
+			st := style("black on_cyan")
+			if idx == sel {
+				if focus == 0 {
+					st = style("bold white on_green")
+				} else {
+					st = style("bold white on_blue")
+				}
+			}
+			row := runeSlice(formatSessionRow(items[idx], checked[idx]), 0, max(0, w-4))
+			putText(r+1+i, c+1, runePad(" "+row, w-2), st)
+		}
+		if top > 0 {
+			putText(r+1, c+w-2, "▲", style("bold yellow on_blue"))
+		}
+		if top+vh < n {
+			putText(r+vh, c+w-2, "▼", style("bold yellow on_blue"))
+		}
+		cnc := c + w - 13
+		okc := cnc - runeLen("  Close  ") - 3
+		btns = []dlgBtn{
+			{r: r + vh + 2, c: okc, lbl: "Close"},
+			{r: r + vh + 2, c: cnc, lbl: "Cancel"},
+		}
+		bp.draw(btns, focus-1)
+		hideCurs()
+		flush()
+	}
+	flash := func(idx int) {
+		bp.armed = idx
+		bp.down = true
+		render()
+		time.Sleep(120 * time.Millisecond)
+	}
+	for {
+		pumpall()
+		draw()
+		render()
+		k, ok := inkey(100)
+		if !ok {
+			continue
+		}
+		if fired, used := bp.handleMouse(k, btns); used {
+			if bp.armed >= 0 {
+				focus = bp.armed + 1
+			}
+			if fired == 0 {
+				flash(0)
+				return collect()
+			}
+			if fired == 1 {
+				flash(1)
+				return nil
+			}
+			continue
+		}
+		if k == "release" || k == "drag" {
+			continue
+		}
+		switch k {
+		case "eof", "esc":
+			return nil
+		case "tab":
+			focus = (focus + 1) % 3
+		case "shift-tab":
+			focus = (focus + 2) % 3
+		case "left":
+			if focus == 2 {
+				focus = 1
+			}
+		case "right":
+			if focus == 1 {
+				focus = 2
+			}
+		case "enter":
+			if focus == 2 {
+				flash(1)
+				return nil
+			}
+			flash(0)
+			return collect()
+		case " ":
+			if focus == 1 {
+				flash(0)
+				return collect()
+			}
+			if focus == 2 {
+				flash(1)
+				return nil
+			}
+			checked[sel] = !checked[sel]
+		case "up", "wheelup":
+			if k == "wheelup" || focus == 0 {
+				sel = max(0, sel-1)
+			}
+		case "down", "wheeldown":
+			if k == "wheeldown" || focus == 0 {
+				sel = min(n-1, sel+1)
+			}
+		case "pgup":
+			if focus == 0 {
+				sel = max(0, sel-vh)
+			}
+		case "pgdn":
+			if focus == 0 {
+				sel = min(n-1, sel+vh)
+			}
+		case "home":
+			if focus == 0 {
+				sel = 0
+			}
+		case "end":
+			if focus == 0 {
+				sel = n - 1
+			}
+		case "click":
+			if mouseR == r && mouseC >= c+2 && mouseC <= c+4 {
+				return nil
+			} else if mouseR > r && mouseR <= r+vh && mouseC > c && mouseC < c+w-1 {
+				focus = 0
+				sel = top + mouseR - r - 1
+				checked[sel] = !checked[sel]
+			} else if mouseR < r || mouseR >= r+h || mouseC < c || mouseC >= c+w {
+				return nil
+			}
+		}
+	}
+}
+
 func note(ttl string, lines []string) {
+	noteBox(ttl, lines, true)
+}
+
+func noteBox(ttl string, lines []string, closeHint bool) {
 	top := 0
 	n := len(lines)
 	for {
@@ -1005,14 +1360,34 @@ func note(ttl string, lines []string) {
 			lw = max(lw, runeLen(t)+4)
 		}
 		w := min(cols-4, lw)
-		vh := min(n, rows-7)
-		r := (rows - vh - 3) / 2
+		hh := 1
+		if !closeHint {
+			hh = 0
+		}
+		vh := min(n, rows-6-hh)
+		hint := ""
+		if closeHint {
+			hint = "Esc or any key closes"
+		}
+		if n > vh {
+			if hint != "" {
+				hint = "Up/Down scroll, " + hint
+			} else {
+				hint = "Up/Down scroll"
+			}
+			hh = 1
+			vh = min(n, rows-7)
+		}
+		r := (rows - vh - 2 - hh) / 2
 		c := (cols - w) / 2
-		panel(r, c, vh+3, w, ttl)
+		panel(r, c, vh+2+hh, w, ttl)
 		for i := 0; i < vh; i++ {
 			putText(r+1+i, c+1, runePad(lines[top+i], w-2), style("black on_c7"))
 		}
-		putText(r+vh+1, c+2, runePad("Up/Down scroll, Esc or any key closes", w-4), style("c8 on_c7"))
+		if hint != "" {
+			putText(r+vh+1, c+2, runePad(hint, w-4), style("c8 on_c7"))
+		}
+		hideCurs()
 		flush()
 		k, ok := inkey(100)
 		if !ok || k == "release" || k == "drag" {
@@ -1465,6 +1840,35 @@ func act(a string) {
 		if j := pick("Windows", items, at); j >= 0 {
 			focus(ws[j])
 		}
+	case "sessions":
+		others := otherSessions()
+		if len(others) == 0 {
+			say("No other sessions")
+			return
+		}
+		names := sessionsDialog(others)
+		if names == nil {
+			return
+		}
+		if len(names) == 0 {
+			say("No sessions selected")
+			return
+		}
+		closed, failed := 0, 0
+		for _, name := range names {
+			if err := sessQuit(name); err != nil {
+				failed++
+			} else {
+				closed++
+			}
+		}
+		if failed > 0 {
+			say(fmt.Sprintf("Closed %d, failed %d session(s)", closed, failed))
+		} else if closed == 1 {
+			say("Closed 1 session")
+		} else {
+			say(fmt.Sprintf("Closed %d sessions", closed))
+		}
 	case "tile":
 		tile(0)
 	case "tileh":
@@ -1522,14 +1926,13 @@ func act(a string) {
 	case "help":
 		note("Help", helpLines)
 	case "about":
-		note("About", []string{
-			fmt.Sprintf("  screeny %s, by David Levinson", ver),
-			fmt.Sprintf("  Build: %d", buildNum),
+		noteBox("About", []string{
+			fmt.Sprintf("  screeny %s (build %d), by David Levinson", ver, buildNum),
 			"  A screen(1) with windows, menus and a mouse.",
 			"",
 			"  Terminal emulation: built-in (xterm-256color).",
 			"  Sessions survive detach: screeny -r to come back.",
-		})
+		}, false)
 	case "menu":
 		if m := domenu(0); m != "" {
 			act(m)

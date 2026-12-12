@@ -120,6 +120,11 @@ func (s *sess) hello(c net.Conn) {
 		fmt.Fprintf(c, "%s %d\n", st, os.Getpid())
 		c.Close()
 		return
+	case len(f) == 1 && f[0] == "quit":
+		io.WriteString(c, "ok\n")
+		c.Close()
+		s.push("quit")
+		return
 	case len(f) == 3 && f[0] == "attach":
 		s.mu.Lock()
 		old := s.conn
@@ -186,6 +191,26 @@ func sessStatus(name string) (attached bool, pid int, ok bool) {
 		return
 	}
 	return f[0] == "attached", atoi(f[1]), true
+}
+
+func sessQuit(name string) error {
+	c, err := net.DialTimeout("unix", sessPath(name), time.Second)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(time.Second))
+	if _, err := io.WriteString(c, "quit\n"); err != nil {
+		return err
+	}
+	line, err := bufio.NewReader(c).ReadString('\n')
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(line) != "ok" {
+		return fmt.Errorf("unexpected response %q", strings.TrimSpace(line))
+	}
+	return nil
 }
 
 func sessCleanup() {
