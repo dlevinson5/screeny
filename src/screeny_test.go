@@ -512,7 +512,7 @@ func TestCLI(t *testing.T) {
 		t.Errorf("-h: code=%d %q", code, got)
 	}
 	got, code = runScreeny(t, "", "-v")
-	if code != 0 || !strings.Contains(got, "screeny 1.0 (go)") {
+	if code != 0 || !strings.Contains(got, "screeny 1.1 (go)") {
 		t.Errorf("-v: code=%d %q", code, got)
 	}
 	got, code = runScreeny(t, "", "-ls")

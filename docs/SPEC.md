@@ -1,6 +1,6 @@
-# `screeny` Baseline Specification (`v1.0`)
+# `screeny` Baseline Specification (`v1.1`)
 
-This document is the reverse-engineered baseline specification of `screeny` (`ver = "1.0"`). It captures the exact current behavior, UI geometry, color/shading mechanics, mouse and keyboard interactions, windowing model, embedded VT emulator, and session protocol as the foundation for future extensions.
+This document is the reverse-engineered baseline specification of `screeny` (`ver = "1.1"`). It captures the exact current behavior, UI geometry, color/shading mechanics, mouse and keyboard interactions, windowing model, embedded VT emulator, and session protocol as the foundation for future extensions.
 
 ---
 
@@ -340,7 +340,7 @@ All modal panels share `panel(r, c, h, w, ttl)` (`src/ui.go`):
 | `screeny -ls` / `-list` | List live sessions as `  <name>  (Attached|Detached)` (prunes dead sockets). |
 | `screeny -r [name]` | Reattach to `name` (auto-selects if exactly 1 session exists; evicts existing attached client). `-x`, `-dr`, `-D` behave identically. |
 | `screeny -R [name]` | Same as `-r`, or starts a new session if none exists. |
-| `screeny -v` | Print `screeny 1.0 (go)`. |
+| `screeny -v` | Print `screeny 1.1 (go)`. |
 | `screeny -h` / `--help` | Print CLI usage summary. |
 
 ### Unix Socket Daemon Protocol (`session.go`)
@@ -361,7 +361,7 @@ All modal panels share `panel(r, c, h, w, ttl)` (`src/ui.go`):
 
 ## 12. Known Baseline Constraints & Natural Extension Points
 
-The following characteristics of `v1.0` represent intentional baseline boundaries and clean targets for future enhancements:
+The following characteristics of `v1.1` represent intentional baseline boundaries and clean targets for future enhancements:
 
 1. **Right-click (`rclick`)**: Decoded in `term.go` and passed to `mouse(k)`, but currently treated identically to `click` (ready for context menus).
 2. **Window numbers `>= 10`**: `Ctrl-A 0..9` only addresses windows `0`–`9`; higher numbers use `F5`, tab clicks, or `:select N`.

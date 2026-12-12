@@ -11,8 +11,8 @@ import (
 )
 
 const (
-	ver      = "1.0"
-	buildNum = 1001
+	ver      = "1.1"
+	buildNum = 1002
 )
 
 var (

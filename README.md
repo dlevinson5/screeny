@@ -147,7 +147,7 @@ ssh user@target-host 'sudo install -m 0755 /tmp/screeny /usr/local/bin/screeny &
 | `screeny -ls` | List active sessions (`Attached` or `Detached`) |
 | `screeny -r [name]` | Reattach to a session (`-R` reattaches or starts one). Takes over if attached elsewhere |
 | `screeny -n [command]` | Run in the current terminal without creating a detachable session |
-| `screeny -v` | Print version (`screeny 1.0 (go)`) |
+| `screeny -v` | Print version (`screeny 1.1 (go)`) |
 | `screeny -h` | Print CLI usage |
 
 ### Mouse Controls
