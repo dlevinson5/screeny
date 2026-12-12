@@ -77,7 +77,8 @@ func (r *swapR) Read(p []byte) (int, error) {
 
 func (s *sess) drop(c net.Conn, msg string) {
 	s.mu.Lock()
-	if s.conn == c {
+	active := s.conn == c
+	if active {
 		s.conn = nil
 	}
 	s.mu.Unlock()
@@ -118,6 +119,11 @@ func (s *sess) hello(c net.Conn) {
 		s.mu.Unlock()
 		fmt.Fprintf(c, "%s %d\n", st, os.Getpid())
 		c.Close()
+		return
+	case len(f) == 1 && f[0] == "quit":
+		io.WriteString(c, "ok\n")
+		c.Close()
+		s.push("quit")
 		return
 	case len(f) == 3 && f[0] == "attach":
 		s.mu.Lock()
@@ -187,6 +193,26 @@ func sessStatus(name string) (attached bool, pid int, ok bool) {
 	return f[0] == "attached", atoi(f[1]), true
 }
 
+func sessQuit(name string) error {
+	c, err := net.DialTimeout("unix", sessPath(name), time.Second)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(time.Second))
+	if _, err := io.WriteString(c, "quit\n"); err != nil {
+		return err
+	}
+	line, err := bufio.NewReader(c).ReadString('\n')
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(line) != "ok" {
+		return fmt.Errorf("unexpected response %q", strings.TrimSpace(line))
+	}
+	return nil
+}
+
 func sessCleanup() {
 	if ss == nil {
 		return
@@ -202,6 +228,40 @@ func sessCleanup() {
 	ss = nil
 }
 
+type joinDisplay struct {
+	mu     sync.Mutex
+	out    io.Writer
+	tail   string
+	active bool
+}
+
+func (d *joinDisplay) Write(p []byte) (int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n, err := d.out.Write(p)
+	s := d.tail + string(p[:n])
+	for i := 0; i < len(s); i++ {
+		if strings.HasPrefix(s[i:], kittyEnter) && i+len(kittyEnter) > len(d.tail) {
+			d.active = true
+		} else if strings.HasPrefix(s[i:], kittyLeave) && i+len(kittyLeave) > len(d.tail) {
+			d.active = false
+		}
+	}
+	d.tail = s[max(0, len(s)-len(kittyEnter)+1):]
+	return n, err
+}
+
+func (d *joinDisplay) leave() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.active {
+		io.WriteString(d.out, leaveSeq)
+		d.active = false
+	} else {
+		io.WriteString(d.out, leaveUISeq)
+	}
+}
+
 func sessJoin(name string) error {
 	c, err := net.Dial("unix", sessPath(name))
 	if err != nil {
@@ -211,6 +271,7 @@ func sessJoin(name string) error {
 	fmt.Fprintf(c, "attach %d %d\n", rows, cols)
 	saved := stty("-g")
 	stty("raw", "-echo")
+	display := &joinDisplay{out: os.Stdout}
 	var wm sync.Mutex
 	send := func(t byte, p []byte) {
 		wm.Lock()
@@ -219,7 +280,7 @@ func sessJoin(name string) error {
 	}
 	done := func(code int) {
 		stty(saved)
-		io.WriteString(os.Stdout, leaveSeq)
+		display.leave()
 		os.Exit(code)
 	}
 	go func() {
@@ -246,7 +307,7 @@ func sessJoin(name string) error {
 	q := make(chan os.Signal, 1)
 	signal.Notify(q, syscall.SIGTERM, syscall.SIGHUP)
 	go func() { <-q; done(1) }()
-	io.Copy(os.Stdout, c)
+	io.Copy(display, c)
 	done(0)
 	return nil
 }

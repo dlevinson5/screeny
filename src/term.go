@@ -44,6 +44,9 @@ var (
 	shadeCache  = map[uint64]uint32{}
 	afterFlush  func()
 	sigOnce     sync.Once
+	decodeMu    sync.Mutex
+	decodeBuf   []byte
+	decodeAt    time.Time
 )
 
 func resetTerm() {
@@ -52,6 +55,10 @@ func resetTerm() {
 	inflight.Store(false)
 	eof.Store(false)
 	curR, dragOn = -1, false
+	decodeMu.Lock()
+	decodeBuf = nil
+	decodeAt = time.Time{}
+	decodeMu.Unlock()
 }
 
 var (
@@ -337,8 +344,11 @@ func stty(a ...string) string {
 }
 
 const (
-	enterSeq = "\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h"
-	leaveSeq = "\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[?1049l"
+	kittyEnter = "\x1b[>26u"
+	kittyLeave = "\x1b[<u"
+	enterSeq   = "\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h" + kittyEnter
+	leaveUISeq = "\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[?1049l"
+	leaveSeq   = kittyLeave + leaveUISeq
 )
 
 var dragOn bool
@@ -385,7 +395,9 @@ func tty(on bool) {
 	}
 	rawOn = on
 	if !on {
-		io.WriteString(out, leaveSeq)
+		if ss == nil {
+			io.WriteString(out, leaveSeq)
+		}
 		if savedTTY != "" {
 			stty(savedTTY)
 		}
@@ -393,7 +405,9 @@ func tty(on bool) {
 	}
 	savedTTY = stty("-g")
 	stty("raw", "-echo")
-	io.WriteString(out, enter())
+	if ss == nil {
+		io.WriteString(out, enter())
+	}
 	updateSize()
 	back, front = nil, nil
 	if in == io.Reader(os.Stdin) {
@@ -421,32 +435,87 @@ func tty(on bool) {
 
 // decode splits raw terminal bytes into key names. Mouse events come as "\x00name;row;col".
 func decode(b []byte) (ks []string) {
-	for len(b) > 0 {
-		c, k, n := b[0], "", 1
-		switch {
-		case c == 27:
-			k, n = escKey(b)
-		case c == 13 || c == 10:
-			k = "enter"
-		case c == 9:
-			k = "tab"
-		case c == 127 || c == 8:
-			k = "bs"
-		case c == 0:
-			k = "ctrl-space"
-		case c < 32:
-			k = "ctrl-" + string(rune('a'+c-1))
-		default:
-			var r rune
-			r, n = utf8.DecodeRune(b)
-			k = string(r)
+	decodeMu.Lock()
+	defer decodeMu.Unlock()
+	if len(b) > 0 {
+		decodeBuf = append(decodeBuf, b...)
+		decodeAt = time.Now()
+	}
+	for len(decodeBuf) > 0 {
+		k, n, incomplete := decodeKey(decodeBuf)
+		if incomplete {
+			break
 		}
-		if k != "" {
+		if n <= 0 {
+			break
+		}
+		if strings.HasPrefix(k, "\x00text;") {
+			for _, r := range strings.TrimPrefix(k, "\x00text;") {
+				ks = append(ks, string(r))
+			}
+		} else if k != "" {
 			ks = append(ks, k)
 		}
-		b = b[n:]
+		decodeBuf = decodeBuf[n:]
+	}
+	if len(decodeBuf) == 0 {
+		decodeAt = time.Time{}
 	}
 	return
+}
+
+func decodeKey(b []byte) (string, int, bool) {
+	c := b[0]
+	switch {
+	case c == 27:
+		if len(b) == 1 {
+			return "", 0, true
+		}
+		if b[1] == '[' || b[1] == 'O' {
+			k, n := escKey(b)
+			return k, n, n == 0
+		}
+		if !utf8.FullRune(b[1:]) {
+			return "", 0, true
+		}
+		r, n := utf8.DecodeRune(b[1:])
+		if nm, ok := map[rune]string{13: "enter", 10: "enter", 9: "tab", 127: "bs", 8: "bs", 27: "esc"}[r]; ok {
+			return "alt-" + nm, 1 + n, false
+		}
+		return "alt-" + string(r), 1 + n, false
+	case c == 13 || c == 10:
+		return "enter", 1, false
+	case c == 9:
+		return "tab", 1, false
+	case c == 127 || c == 8:
+		return "bs", 1, false
+	case c == 0:
+		return "ctrl-space", 1, false
+	case c < 32:
+		return "ctrl-" + string(rune('a'+c-1)), 1, false
+	default:
+		if !utf8.FullRune(b) {
+			return "", 0, true
+		}
+		r, n := utf8.DecodeRune(b)
+		return string(r), n, false
+	}
+}
+
+func flushDecode() (string, bool) {
+	decodeMu.Lock()
+	defer decodeMu.Unlock()
+	if len(decodeBuf) == 0 || time.Since(decodeAt) < 60*time.Millisecond {
+		return "", false
+	}
+	if len(decodeBuf) == 1 && decodeBuf[0] == 27 {
+		decodeBuf = nil
+		decodeAt = time.Time{}
+		return "esc", true
+	}
+	decodeBuf = nil
+	decodeAt = time.Time{}
+	return "", false
 }
 
 var (
@@ -456,7 +525,7 @@ var (
 
 func escKey(b []byte) (string, int) {
 	if len(b) == 1 {
-		return "esc", 1
+		return "", 0
 	}
 	if b[1] != '[' && b[1] != 'O' {
 		r, n := utf8.DecodeRune(b[1:])
@@ -470,7 +539,7 @@ func escKey(b []byte) (string, int) {
 		j++
 	}
 	if j >= len(b) {
-		return "", len(b)
+		return "", 0
 	}
 	par, fin := string(b[2:j]), b[j]
 	n := j + 1
@@ -505,9 +574,15 @@ func escKey(b []byte) (string, int) {
 		return fmt.Sprintf("\x00%s;%d;%d", name, y-1, x-1), n
 	}
 	ps := strings.Split(par, ";")
-	mod := ""
-	if len(ps) > 1 {
-		mod = map[string]string{"2": "shift-", "3": "alt-", "5": "ctrl-"}[ps[1]]
+	mod, event := keyModifiers(ps)
+	if event == 3 && fin != 'u' {
+		return "", n
+	}
+	if fin == 'u' {
+		return kittyKey(par), n
+	}
+	if fin == '~' && len(ps) >= 3 && ps[0] == "27" && ps[2] == "27" {
+		return mod + "esc", n
 	}
 	name := csiBase[fin]
 	if fin == '~' {
@@ -517,6 +592,103 @@ func escKey(b []byte) (string, int) {
 		return "", n
 	}
 	return mod + name, n
+}
+
+func keyModifiers(params []string) (string, int) {
+	if len(params) < 2 {
+		return "", 1
+	}
+	fields := strings.Split(params[1], ":")
+	mods := 0
+	if fields[0] != "" {
+		mods = atoi(fields[0]) - 1
+	}
+	event := 1
+	if len(fields) > 1 {
+		event = atoi(fields[1])
+	}
+	prefix := ""
+	if mods&1 != 0 {
+		prefix += "shift-"
+	}
+	if mods&2 != 0 {
+		prefix += "alt-"
+	}
+	if mods&4 != 0 {
+		prefix += "ctrl-"
+	}
+	return prefix, event
+}
+
+func kittyKey(params string) string {
+	fields := strings.Split(params, ";")
+	keyFields := strings.Split(fields[0], ":")
+	code, err := strconv.Atoi(keyFields[0])
+	if err != nil {
+		return ""
+	}
+	_, event := keyModifiers(fields)
+	if event == 3 {
+		return ""
+	}
+	if code >= 57441 && code <= 57452 {
+		return ""
+	}
+	mods := 0
+	if len(fields) > 1 {
+		modFields := strings.Split(fields[1], ":")
+		if modFields[0] != "" {
+			mods = atoi(modFields[0]) - 1
+		}
+	}
+	text := ""
+	if len(fields) > 2 {
+		var b strings.Builder
+		for _, part := range strings.Split(fields[2], ":") {
+			if n, e := strconv.Atoi(part); e == nil && utf8.ValidRune(rune(n)) {
+				b.WriteRune(rune(n))
+			}
+		}
+		text = b.String()
+	}
+	if text != "" && mods&6 == 0 {
+		return "\x00text;" + text
+	}
+	if code == 0 {
+		return ""
+	}
+	name := map[int]string{
+		27: "esc", 13: "enter", 9: "tab", 127: "bs",
+		2: "ins", 3: "del", 5: "pgup", 6: "pgdn",
+	}[code]
+	if code >= 57364 && code <= 57375 {
+		name = fmt.Sprintf("f%d", code-57363)
+	}
+	if name == "" {
+		if code >= 57344 && code <= 63743 {
+			return ""
+		}
+		if code == 32 && mods&4 != 0 {
+			return "ctrl-space"
+		}
+		if code > 0 && code < 32 {
+			name = "ctrl-" + string(rune('a'+code-1))
+		} else if utf8.ValidRune(rune(code)) {
+			name = string(rune(code))
+		} else {
+			return ""
+		}
+		if mods&4 != 0 && !strings.HasPrefix(name, "ctrl-") {
+			name = "ctrl-" + strings.ToLower(name)
+			mods &^= 4
+		}
+		if mods&2 != 0 && !strings.HasPrefix(name, "ctrl-") {
+			name = "alt-" + name
+			mods &^= 2
+		}
+	}
+	prefix, _ := keyModifiers([]string{"", strconv.Itoa(mods + 1)})
+	return prefix + name
 }
 
 func want() {
@@ -550,6 +722,9 @@ func handleKey(k string) string {
 		back, front, curR = nil, nil, -1
 		updateSize()
 		return "resize"
+	case k == "quit":
+		eof.Store(true)
+		return "eof"
 	case strings.HasPrefix(k, "\x00"):
 		f := strings.Split(k[1:], ";")
 		mouseR, _ = strconv.Atoi(f[1])
@@ -560,25 +735,55 @@ func handleKey(k string) string {
 }
 
 func inkey(ms int) (string, bool) {
-	var tc <-chan time.Time
+	var poll time.Time
 	if ms >= 0 {
-		t := time.NewTimer(time.Duration(ms) * time.Millisecond)
-		defer t.Stop()
-		tc = t.C
+		poll = time.Now().Add(time.Duration(ms) * time.Millisecond)
 	}
-	select {
-	case k := <-keys:
-		return handleKey(k), true
-	default:
+	for {
+		select {
+		case k := <-keys:
+			if result, ok := inputKey(k); ok {
+				return result, true
+			}
+			continue
+		default:
+		}
+		if eof.Load() {
+			return "eof", true
+		}
+		want()
+		var tc <-chan time.Time
+		var timer *time.Timer
+		if ms >= 0 {
+			wait := time.Until(poll)
+			if wait < 0 {
+				wait = 0
+			}
+			timer = time.NewTimer(wait)
+			tc = timer.C
+		}
+		select {
+		case k := <-keys:
+			if timer != nil {
+				timer.Stop()
+			}
+			if result, ok := inputKey(k); ok {
+				return result, true
+			}
+		case <-tc:
+			if timer != nil {
+				timer.Stop()
+			}
+			if ms >= 0 && !time.Now().Before(poll) {
+				if k, ok := flushDecode(); ok {
+					return inputKey(k)
+				}
+				return "", false
+			}
+		}
 	}
-	if eof.Load() {
-		return "eof", true
-	}
-	want()
-	select {
-	case k := <-keys:
-		return handleKey(k), true
-	case <-tc:
-		return "", false
-	}
+}
+
+func inputKey(k string) (string, bool) {
+	return handleKey(k), true
 }
